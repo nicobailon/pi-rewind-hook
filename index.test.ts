@@ -187,6 +187,84 @@ async function createSubmoduleFixture(repoRoot: string) {
   return { beforeSubmoduleCommit, firstCommit, firstSuperCommit, secondSuperCommit };
 }
 
+async function createNestedSubmoduleFixture(repoRoot: string) {
+  // Mirrors a repository whose submodule (outer) carries its own submodule (inner), next to a plain submodule (plain).
+  const base = path.dirname(repoRoot);
+  async function makeRepo(prefix: string) {
+    const repo = await mkdtemp(path.join(base, prefix));
+    await runGitChecked(repo, ["init"]);
+    await runGitChecked(repo, ["config", "user.name", "Rewind Test"]);
+    await runGitChecked(repo, ["config", "user.email", "rewind@example.com"]);
+    return repo;
+  }
+  async function commitFile(repo: string, file: string, content: string, message: string) {
+    await writeFile(path.join(repo, file), content);
+    await runGitChecked(repo, ["add", file]);
+    await runGitChecked(repo, ["commit", "-m", message]);
+    return gitStdout(repo, ["rev-parse", "HEAD"]);
+  }
+
+  const innerRepo = await makeRepo("rewind-inner-source-");
+  await commitFile(innerRepo, "inner.txt", "inner v1\n", "inner v1");
+  const outerRepo = await makeRepo("rewind-outer-source-");
+  await runGitChecked(outerRepo, ["-c", "protocol.file.allow=always", "submodule", "add", "-q", innerRepo, "lib/inner"]);
+  const outerFirst = await commitFile(outerRepo, "outer.txt", "outer v1\n", "outer v1");
+  const outerSecond = await commitFile(outerRepo, "outer.txt", "outer v2\n", "outer v2");
+  const plainRepo = await makeRepo("rewind-plain-source-");
+  const plainFirst = await commitFile(plainRepo, "plain.txt", "plain v1\n", "plain v1");
+  const plainSecond = await commitFile(plainRepo, "plain.txt", "plain v2\n", "plain v2");
+
+  const allowFile = ["-c", "protocol.file.allow=always"];
+  await runGitChecked(repoRoot, [...allowFile, "submodule", "add", "-q", outerRepo, "outer"]);
+  await runGitChecked(repoRoot, [...allowFile, "submodule", "add", "-q", plainRepo, "plain"]);
+  await runGitChecked(repoRoot, ["-C", "outer", "checkout", "-q", "--detach", outerFirst]);
+  await runGitChecked(repoRoot, [...allowFile, "-C", "outer", "submodule", "update", "-q", "--init", "--recursive"]);
+  await runGitChecked(repoRoot, ["-C", "plain", "checkout", "-q", "--detach", plainFirst]);
+  await runGitChecked(repoRoot, ["add", "outer", "plain"]);
+  const firstSuperCommit = await commitFile(repoRoot, "top.txt", "top v1\n", "outer v1, plain v1, top v1");
+  // Only the plain submodule and a regular file change; outer keeps its commit.
+  await runGitChecked(repoRoot, ["-C", "plain", "checkout", "-q", "--detach", plainSecond]);
+  await runGitChecked(repoRoot, ["add", "plain"]);
+  const secondSuperCommit = await commitFile(repoRoot, "top.txt", "top v2\n", "outer v1, plain v2, top v2");
+  // Now outer, the submodule with a nested submodule, changes too.
+  await runGitChecked(repoRoot, ["-C", "outer", "checkout", "-q", "--detach", outerSecond]);
+  await runGitChecked(repoRoot, ["add", "outer"]);
+  await runGitChecked(repoRoot, ["commit", "-q", "-m", "outer v2"]);
+  const thirdSuperCommit = await gitStdout(repoRoot, ["rev-parse", "HEAD"]);
+
+  return { outerFirst, outerSecond, plainFirst, plainSecond, firstSuperCommit, secondSuperCommit, thirdSuperCommit };
+}
+
+function restoreEntries(currentSnapshot: string, targetSnapshot: string): RewindEntry[] {
+  return [
+    {
+      type: "custom_message",
+      id: "target-entry",
+      parentId: null,
+      timestamp: new Date().toISOString(),
+      customType: "target",
+      content: "target",
+      display: true,
+    },
+    {
+      type: "custom",
+      id: "current-op",
+      parentId: "target-entry",
+      timestamp: new Date().toISOString(),
+      customType: "rewind-op",
+      data: { v: 2, snapshots: [currentSnapshot], current: 0 },
+    },
+    {
+      type: "custom",
+      id: "target-op",
+      parentId: "current-op",
+      timestamp: new Date().toISOString(),
+      customType: "rewind-op",
+      data: { v: 2, snapshots: [targetSnapshot], bindings: [["target-entry", 0]] },
+    },
+  ];
+}
+
 async function createHarness(options: {
   settings?: Record<string, unknown>;
   failGitSubcommands?: string[];
@@ -1180,6 +1258,100 @@ test("session_before_tree cancels before removing a submodule", async () => {
     assert.deepEqual(result, { cancel: true });
     assert.equal(harness.readRepoFile("nested/file.txt"), "submodule v2\n");
     assert.ok(harness.notifications.some(({ message }) => message.includes("adding or removing submodules")));
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("session_before_tree restores files when an unchanged submodule has nested submodules", async () => {
+  const harness = await createHarness({ settings: { rewind: { silentCheckpoints: true } } });
+
+  try {
+    const fixture = await createNestedSubmoduleFixture(harness.repoRoot);
+    await runGitChecked(harness.repoRoot, ["checkout", "-q", "--detach", fixture.secondSuperCommit]);
+    await runGitChecked(harness.repoRoot, ["submodule", "update", "-q"]);
+    // A checkout of outer would detach it from this branch.
+    await runGitChecked(harness.repoRoot, ["-C", "outer", "switch", "-q", "-c", "work"]);
+    harness.currentSession.replaceEntries(restoreEntries(fixture.secondSuperCommit, fixture.firstSuperCommit));
+
+    await harness.invoke("session_start", {});
+    harness.enqueueSelection("Restore files to that point");
+    const result = await harness.invoke("session_before_tree", { preparation: { targetId: "target-entry" } });
+
+    assert.equal(result, undefined);
+    assert.equal(harness.readRepoFile("top.txt"), "top v1\n");
+    assert.equal(await gitStdout(harness.repoRoot, ["-C", "plain", "rev-parse", "HEAD"]), fixture.plainFirst);
+    assert.equal(await gitStdout(harness.repoRoot, ["-C", "outer", "rev-parse", "HEAD"]), fixture.outerFirst);
+    assert.equal(harness.readRepoFile("outer/lib/inner/inner.txt"), "inner v1\n");
+    assert.equal(await gitStdout(harness.repoRoot, ["-C", "outer", "symbolic-ref", "--short", "HEAD"]), "work");
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("session_before_tree cancels when a submodule with nested submodules changes", async () => {
+  const harness = await createHarness({ settings: { rewind: { silentCheckpoints: true } } });
+
+  try {
+    const fixture = await createNestedSubmoduleFixture(harness.repoRoot);
+    harness.currentSession.replaceEntries(restoreEntries(fixture.thirdSuperCommit, fixture.firstSuperCommit));
+
+    await harness.invoke("session_start", {});
+    harness.enqueueSelection("Restore files to that point");
+    const result = await harness.invoke("session_before_tree", { preparation: { targetId: "target-entry" } });
+
+    assert.deepEqual(result, { cancel: true });
+    assert.equal(harness.readRepoFile("top.txt"), "top v2\n");
+    assert.equal(await gitStdout(harness.repoRoot, ["-C", "outer", "rev-parse", "HEAD"]), fixture.outerSecond);
+    assert.ok(harness.notifications.some(({ message }) => message.includes("cannot restore nested submodules: outer")));
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("session_before_tree cancels when an unchanged submodule is dirty", async () => {
+  const harness = await createHarness({ settings: { rewind: { silentCheckpoints: true } } });
+
+  try {
+    const fixture = await createNestedSubmoduleFixture(harness.repoRoot);
+    await runGitChecked(harness.repoRoot, ["checkout", "-q", "--detach", fixture.secondSuperCommit]);
+    await runGitChecked(harness.repoRoot, ["submodule", "update", "-q"]);
+    await harness.writeRepoFile("outer/outer.txt", "dirty outer\n");
+    harness.currentSession.replaceEntries(restoreEntries(fixture.secondSuperCommit, fixture.firstSuperCommit));
+
+    await harness.invoke("session_start", {});
+    harness.enqueueSelection("Restore files to that point");
+    const result = await harness.invoke("session_before_tree", { preparation: { targetId: "target-entry" } });
+
+    assert.deepEqual(result, { cancel: true });
+    assert.equal(harness.readRepoFile("top.txt"), "top v2\n");
+    assert.equal(harness.readRepoFile("outer/outer.txt"), "dirty outer\n");
+    assert.equal(await gitStdout(harness.repoRoot, ["-C", "plain", "rev-parse", "HEAD"]), fixture.plainSecond);
+    assert.ok(harness.notifications.some(({ message }) => message.includes("dirty submodule: outer")));
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("session_before_tree cancels before any write when an unchanged submodule is deinitialized", async () => {
+  const harness = await createHarness({ settings: { rewind: { silentCheckpoints: true } } });
+
+  try {
+    const fixture = await createNestedSubmoduleFixture(harness.repoRoot);
+    await runGitChecked(harness.repoRoot, ["checkout", "-q", "--detach", fixture.secondSuperCommit]);
+    await runGitChecked(harness.repoRoot, ["submodule", "update", "-q"]);
+    harness.currentSession.replaceEntries(restoreEntries(fixture.secondSuperCommit, fixture.firstSuperCommit));
+
+    await harness.invoke("session_start", {});
+    await harness.invoke("turn_start", { turnIndex: 0 });
+    // The reused snapshot index keeps the gitlink of outer after deinit.
+    await runGitChecked(harness.repoRoot, ["submodule", "deinit", "-q", "-f", "outer"]);
+    harness.enqueueSelection("Restore files to that point");
+    const result = await harness.invoke("session_before_tree", { preparation: { targetId: "target-entry" } });
+
+    assert.deepEqual(result, { cancel: true });
+    assert.equal(harness.readRepoFile("top.txt"), "top v2\n");
+    assert.equal(await gitStdout(harness.repoRoot, ["-C", "plain", "rev-parse", "HEAD"]), fixture.plainSecond);
   } finally {
     await harness.cleanup();
   }

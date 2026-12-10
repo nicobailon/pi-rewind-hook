@@ -180,7 +180,7 @@ Rewind restores the exact file state for the snapshot domain it owns:
 
 Before restoring target contents, it deletes paths present in the current snapshot but absent from the target snapshot, then restores the target snapshot into the worktree only.
 
-Submodules are supported only when their paths stay unchanged, their worktrees are clean and initialized, and each target commit is already available locally. Rewind checks out those target commits without fetching. Exact restore is refused with a clear error for dirty or unavailable submodule state, added or removed submodule paths, and nested submodules; uncommitted files inside submodules are not part of snapshots.
+Submodules are supported only when their paths stay unchanged, their worktrees are clean and initialized, and each target commit is already available locally. Rewind checks out only the submodules whose commit differs between the current snapshot and the target snapshot, without fetching. It does not touch a submodule whose commit stays the same, even if that submodule has nested submodules. Exact restore is refused with a clear error for dirty or unavailable submodule state, added or removed submodule paths, and a changed submodule that has nested submodules; uncommitted files inside submodules are not part of snapshots.
 
 Out of scope:
 
