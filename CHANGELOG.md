@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- Restoring files works when a submodule has its own submodules and keeps the same commit, for example `lib/openzeppelin-contracts` in a Foundry project. Before, every file restore in such a project failed with `cannot restore nested submodules`. Rewind now checks out only the submodules whose commit changes, so the other submodules also keep their current branch.
+
 ## [1.8.9] - 2026-11-17
 
 ### Highlights

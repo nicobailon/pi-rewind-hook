@@ -572,6 +572,11 @@ export default function rewindExtension(pi: ExtensionAPI) {
       );
     }
 
+    // A submodule whose gitlink commit is the same in both trees needs no checkout, so skip its nested check.
+    const currentCommits = new Map(currentEntries.map((entry) => [entry.path, entry.commitSha]));
+    const changedTargets = targetEntries.filter((entry) => currentCommits.get(entry.path) !== entry.commitSha);
+    const changedCommitPaths = new Set(changedTargets.map((entry) => entry.path));
+
     await assertSubmoduleWorktreesClean(root, currentEntries, "restore exact files");
 
     const commitsToInspect = new Map<string, GitlinkEntry>();
@@ -589,6 +594,7 @@ export default function rewindExtension(pi: ExtensionAPI) {
           `cannot inspect submodule ${entryPath}: commit ${commitSha.slice(0, 12)} is unavailable locally`,
         );
       }
+      if (!changedCommitPaths.has(entryPath)) continue;
 
       const targetTreeSha = (await execGitChecked(["-C", submodulePath, "show", "-s", "--format=%T", commitSha])).stdout.trim();
       const nestedEntries = await getGitlinkEntries(targetTreeSha, ["-C", submodulePath]);
@@ -596,6 +602,7 @@ export default function rewindExtension(pi: ExtensionAPI) {
         throw new UnsupportedSubmoduleStateError(`cannot restore nested submodules: ${entryPath}`);
       }
     }
+    return changedTargets;
   }
 
   async function restoreSubmodules(root: string, entries: GitlinkEntry[]) {
@@ -1012,9 +1019,9 @@ export default function rewindExtension(pi: ExtensionAPI) {
 
     const currentSubmodules = await getGitlinkEntries(currentTreeSha);
     const targetSubmodules = await getGitlinkEntries(targetTreeSha);
-    if (currentSubmodules.length > 0 || targetSubmodules.length > 0) {
-      await prepareSubmoduleRestore(repoRoot!, currentSubmodules, targetSubmodules);
-    }
+    const changedSubmodules = currentSubmodules.length > 0 || targetSubmodules.length > 0
+      ? await prepareSubmoduleRestore(repoRoot!, currentSubmodules, targetSubmodules)
+      : [];
 
     if (currentTreeSha === targetTreeSha) {
       lastExact = { commitSha: targetCommitSha, treeSha: targetTreeSha };
@@ -1026,7 +1033,7 @@ export default function rewindExtension(pi: ExtensionAPI) {
     await deletePathsFromWorkingTree(pathsToDelete);
     await execGitChecked(["-c", "core.autocrlf=false", "restore", `--source=${targetCommitSha}`, "--worktree", "--", "."]);
     if (targetSubmodules.length > 0) {
-      await restoreSubmodules(repoRoot!, targetSubmodules);
+      await restoreSubmodules(repoRoot!, changedSubmodules);
       const { treeSha: restoredTreeSha } = await captureWorktreeTree();
       if (restoredTreeSha !== targetTreeSha) {
         throw new Error(`submodule restore did not produce target tree ${targetTreeSha}`);
